@@ -10,26 +10,31 @@ without rewriting the whole WiFi port configuration:
 
 ## 1. High-level architecture
 
-Two systems are involved: Console (the management application) and the AMT Device
-(the managed endpoint). Console exposes a user-facing REST API on one side and
-talks to the device over WS-Management (WSMAN) on the other, using the Intel® AMT
-SDK semantics implemented by the `go-wsman-messages` library. Both sync toggles
-are driven through the single `AMT_WiFiPortConfigurationService` instance on the
-device.
+Two **physically separate** systems are involved:
+- ☁️ **Console** (the management application running in cloud/data center)
+- 🖥️ **AMT Device** (the physical Intel vPro hardware at customer site)
+
+Console exposes a user-facing REST API on one side and talks to the device over WS-Management (WSMAN) on the other, using the Intel® AMT SDK semantics implemented by the `go-wsman-messages` library. Both sync toggles are driven through the single `AMT_WiFiPortConfigurationService` instance **running on the physical device**.
 
 ```mermaid
 flowchart LR
-    Client[REST client] -->|GET / POST profileSync/:guid| ConsoleAPI[Console REST API]
-    subgraph Console
+    Client[REST client] -->|GET / POST profileSync/:guid| ConsoleAPI[☁️ Console REST API]
+    subgraph Console["☁️ Console (Cloud/Data Center)"]
         ConsoleAPI --> UseCase[Devices Use Case]
         UseCase --> WSMAN[wsman.Management adapter]
     end
-    WSMAN -->|SOAP / XML over HTTPS| Svc
-    subgraph Device[Intel® AMT Device]
-        Svc[AMT_WiFiPortConfigurationService]
-        Caps[AMT_BootCapabilities]
+    WSMAN -->|SOAP / XML over HTTPS<br/>Network Communication| Svc
+    subgraph Device["🖥️ Physical Intel® AMT Device<br/>(Customer Site)"]
+        Svc[AMT_WiFiPortConfigurationService<br/>runs on device firmware]
+        Caps[AMT_BootCapabilities<br/>stored on device]
     end
     WSMAN -.UEFI gate.-> Caps
+    
+    classDef consolestyle fill:#cce6ff,stroke:#0066cc,stroke-width:3px
+    classDef devicestyle fill:#ffcccc,stroke:#cc0000,stroke-width:3px
+    
+    class Console consolestyle
+    class Device devicestyle
 ```
 
 ## 2. Console interfaces and data
@@ -118,15 +123,19 @@ GET flow — `GetWirelessProfileSync` read the
 ```mermaid
 sequenceDiagram
     participant C as REST client
-    participant API as Console API
-    participant UC as Devices Use Case
-    participant W as wsman.Management
-    participant D as AMT Device
+    participant API as ☁️ Console API
+    participant UC as ☁️ Devices Use Case
+    participant W as ☁️ wsman.Management
+    participant D as 🖥️ Physical AMT Device
+
+    Note over API,W: Console (Cloud/Data Center)
+    Note over D: Physical Hardware (Customer Site)
 
     C->>API: GET profileSync/:guid
     API->>UC: GetWirelessProfileSync(guid)
     UC->>W: setup client + GetWiFiPorts()
     W->>D: Enumerate + Pull CIM_WiFiPort
+    Note over W,D: Network: SOAP/XML over HTTPS
     alt no WiFi interface
         W-->>UC: ErrNoWiFiPort
         UC-->>API: ErrNoWiFiPort
@@ -134,6 +143,7 @@ sequenceDiagram
     else WiFi interface present
         UC->>W: GetWiFiPortConfigurationService()
         W->>D: AMT_WiFiPortConfigurationService.Get
+        Note over D: Read sync settings from device
         D-->>W: service state
         UC->>W: GetPowerCapabilities()
         W->>D: AMT_BootCapabilities

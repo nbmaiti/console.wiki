@@ -6,10 +6,145 @@ WiFi profiles stored on an Intel® AMT managed device.
 
 ## 1. High-level architecture
 
-Two systems are involved: **Console** (the management application) and the
-**AMT Device** (the managed endpoint). Console exposes a user-facing REST API on
-one side and talks to the device over WS-Management (WSMAN) on the other, using
-the **Intel® AMT SDK semantics implemented by the `go-wsman-messages` library**.
+Two **physically separate** systems are involved:
+- ☁️ **Console** (the management application running in cloud/data center)
+- 🖥️ **AMT Device** (the physical Intel vPro hardware at customer site)
+
+Console exposes a user-facing REST API on one side and talks to the device over WS-Management (WSMAN) on the other, using the **Intel® AMT SDK semantics implemented by the `go-wsman-messages` library**.
+
+### System Architecture Overview
+
+```mermaid
+flowchart TD
+    subgraph External[External Clients]
+        WEB[Web UI]
+        CLI[curl / CLI]
+        AUTO[Automation Scripts]
+    end
+    
+    subgraph Console_Stack["☁️ Console Application Stack<br/>(Cloud/Data Center Infrastructure)"]
+        direction TB
+        
+        subgraph API_Layer[REST API Layer]
+            GET_PROF[GET /wireless/profile/:guid]
+            POST_PROF[POST /wireless/profile/:guid]
+            PATCH_PROF[PATCH /wireless/profile/:guid]
+            DELETE_PROF[DELETE /wireless/profile/:guid/:name]
+        end
+        
+        subgraph Controller[HTTP Controllers]
+            HANDLER[wifiprofile.go]
+            VALIDATOR[Wireless Profile Validator]
+            BINDER[Request Binding]
+        end
+        
+        subgraph UseCase[Devices Use Case]
+            GET_UC[GetWirelessProfiles]
+            ADD_UC[AddWirelessProfile]
+            UPDATE_UC[UpdateWirelessProfile]
+            DELETE_UC[DeleteWirelessProfile]
+            CERT_ORCH[Certificate Orchestration]
+            UNIQ_CHECK[Uniqueness Validation]
+        end
+        
+        subgraph WSMAN_Adapter[WSMAN Management Layer]
+            CLIENT[WSMAN Client Setup]
+            WIFI_OPS[WiFi Operations]
+            CERT_OPS[Certificate Operations]
+        end
+    end
+    
+    subgraph Device["🖥️ Physical Intel® AMT Device<br/>(Customer Site Hardware)"]
+        direction TB
+        
+        subgraph WiFi_Service[WiFi Port Configuration Service]
+            WPCS[AMT_WiFiPortConfigurationService]
+            ADD_WIFI[AddWiFiSettings]
+            UPDATE_WIFI[UpdateWiFiSettings]
+        end
+        
+        subgraph WiFi_Data[WiFi Configuration Data]
+            WES[CIM_WiFiEndpointSettings<br/>SSID, Priority, Auth/Encryption]
+            IEEE8021X[CIM_IEEE8021xSettings<br/>EAP Method, Username]
+            DEPEND[CIM_ConcreteDependency<br/>Links WiFi to 802.1x]
+        end
+        
+        subgraph Cert_Service[Certificate Management on Device]
+            PKMS[AMT_PublicKeyManagementService]
+            PRIV_KEY[Private Keys]
+            CLIENT_CERT[Client Certificates]
+            CA_CERT[Trusted Root CA Certs]
+        end
+    end
+    
+    WEB --> GET_PROF
+    WEB --> POST_PROF
+    WEB --> PATCH_PROF
+    WEB --> DELETE_PROF
+    
+    CLI --> GET_PROF
+    CLI --> POST_PROF
+    AUTO --> POST_PROF
+    
+    GET_PROF --> HANDLER
+    POST_PROF --> HANDLER
+    PATCH_PROF --> HANDLER
+    DELETE_PROF --> HANDLER
+    
+    HANDLER --> VALIDATOR
+    HANDLER --> BINDER
+    VALIDATOR --> GET_UC
+    VALIDATOR --> ADD_UC
+    VALIDATOR --> UPDATE_UC
+    VALIDATOR --> DELETE_UC
+    
+    ADD_UC --> UNIQ_CHECK
+    UPDATE_UC --> UNIQ_CHECK
+    ADD_UC --> CERT_ORCH
+    UPDATE_UC --> CERT_ORCH
+    
+    GET_UC --> CLIENT
+    ADD_UC --> CLIENT
+    UPDATE_UC --> CLIENT
+    DELETE_UC --> CLIENT
+    
+    CLIENT --> WIFI_OPS
+    CERT_ORCH --> CERT_OPS
+    
+    WIFI_OPS -->|WSMAN SOAP/XML| WPCS
+    CERT_OPS -->|WSMAN SOAP/XML| PKMS
+    
+    WPCS --> ADD_WIFI
+    WPCS --> UPDATE_WIFI
+    ADD_WIFI --> WES
+    ADD_WIFI --> IEEE8021X
+    UPDATE_WIFI --> WES
+    UPDATE_WIFI --> IEEE8021X
+    
+    IEEE8021X --- DEPEND
+    WES --- DEPEND
+    
+    PKMS --> PRIV_KEY
+    PKMS --> CLIENT_CERT
+    PKMS --> CA_CERT
+    
+    classDef externalstyle fill:#e6f7ff,stroke:#333,stroke-width:2px
+    classDef consolestyle fill:#cce6ff,stroke:#0066cc,stroke-width:3px
+    classDef apistyle fill:#b3d9ff,stroke:#0066cc,stroke-width:2px
+    classDef usecasestyle fill:#99ccff,stroke:#0066cc,stroke-width:2px
+    classDef wsmanstyle fill:#80bfff,stroke:#0066cc,stroke-width:2px
+    classDef devicestyle fill:#ffcccc,stroke:#cc0000,stroke-width:3px
+    
+    class WEB,CLI,AUTO externalstyle
+    class Console_Stack consolestyle
+    class GET_PROF,POST_PROF,PATCH_PROF,DELETE_PROF,HANDLER,VALIDATOR,BINDER apistyle
+    class GET_UC,ADD_UC,UPDATE_UC,DELETE_UC,CERT_ORCH,UNIQ_CHECK usecasestyle
+    class CLIENT,WIFI_OPS,CERT_OPS wsmanstyle
+    class Device devicestyle
+    class WPCS,ADD_WIFI,UPDATE_WIFI,WES,IEEE8021X,DEPEND,PKMS,PRIV_KEY,CLIENT_CERT,CA_CERT devicestyle
+```
+
+### Component Interaction (Simplified)
 
 ```mermaid
 flowchart LR
@@ -17,7 +152,7 @@ flowchart LR
         UI["Operator / Web UI / curl"]
     end
 
-    subgraph CONSOLE["Console (management application)"]
+    subgraph CONSOLE["☁️ Console<br/>(Cloud/Data Center Management Application)"]
         direction TB
         API["User-facing REST API<br/>(HTTP/JSON, gin)<br/>/api/v1/amt/networkSettings/wireless/profile"]
         UC["Devices Use Case<br/>(business rules, validation,<br/>cert orchestration)"]
@@ -25,12 +160,12 @@ flowchart LR
         API --> UC --> WSMAN
     end
 
-    subgraph DEVICE["AMT Device (managed endpoint)"]
+    subgraph DEVICE["🖥️ Physical AMT Device<br/>(Customer Site Hardware)"]
         direction TB
         WPCS["AMT_WiFiPortConfigurationService"]
         WES["CIM_WiFiEndpointSettings"]
         X1["CIM_IEEE8021xSettings"]
-        PKMS["AMT_PublicKeyManagementService<br/>(certs / private keys)"]
+        PKMS["AMT_PublicKeyManagementService<br/>(certs / private keys stored on device)"]
     end
 
     UI -- "HTTPS + Bearer token" --> API
@@ -38,6 +173,12 @@ flowchart LR
     WPCS --- WES
     WPCS --- X1
     WSMAN -. "802.1x cert provisioning" .-> PKMS
+    
+    classDef consolestyle fill:#cce6ff,stroke:#0066cc,stroke-width:3px
+    classDef devicestyle fill:#ffcccc,stroke:#cc0000,stroke-width:3px
+    
+    class CONSOLE consolestyle
+    class DEVICE devicestyle
 ```
 
 **AMT SDK in use:** `github.com/device-management-toolkit/go-wsman-messages/v2`
@@ -106,6 +247,89 @@ Transport: WS-Management (SOAP/XML) over HTTPS to the device, established via
 
 ## 3. Business logic layer (Devices Use Case)
 
+### Use Case Flow Diagram
+
+```mermaid
+flowchart TD
+    START[API Request]
+    
+    subgraph Setup[Setup Phase]
+        LOAD_DEV[Load Device by GUID]
+        OPEN_WSMAN[Open WSMAN Client]
+        CHECK_WIFI{WiFi Port<br/>Exists?}
+    end
+    
+    subgraph Validation[Validation Phase]
+        GET_EXISTING[Get Existing WiFi Settings]
+        CHECK_NAME{Profile Name<br/>Duplicate?}
+        CHECK_PRIORITY{Priority<br/>Duplicate?}
+        VALIDATE_REQ[Validate Request Fields]
+    end
+    
+    subgraph Cert_Provision[Certificate Provisioning - 802.1x Only]
+        CHECK_8021X{Has IEEE8021x<br/>Config?}
+        PROVISION_PRIV[Provision Private Key]
+        PROVISION_CLIENT[Provision Client Cert]
+        PROVISION_CA[Provision CA Cert]
+        WAIT_AMT[Wait for AMT Cert Handling<br/>Short Pause]
+    end
+    
+    subgraph Apply[Apply Configuration]
+        BUILD_REQ[Build WiFi Settings Request]
+        CALL_ADD[Call AddWiFiSettings]
+        CALL_UPDATE[Call UpdateWiFiSettings]
+        CALL_DELETE[Call DeleteWiFiSetting]
+    end
+    
+    SUCCESS[204 No Content]
+    ERROR_NO_WIFI[404 Not Found<br/>No WiFi Port]
+    ERROR_DUP[409 Conflict<br/>Duplicate Name/Priority]
+    ERROR_INVALID[400 Bad Request<br/>Invalid Fields]
+    
+    START --> LOAD_DEV
+    LOAD_DEV --> OPEN_WSMAN
+    OPEN_WSMAN --> CHECK_WIFI
+    
+    CHECK_WIFI -->|No| ERROR_NO_WIFI
+    CHECK_WIFI -->|Yes| GET_EXISTING
+    
+    GET_EXISTING --> CHECK_NAME
+    CHECK_NAME -->|Duplicate| ERROR_DUP
+    CHECK_NAME -->|Unique| CHECK_PRIORITY
+    
+    CHECK_PRIORITY -->|Duplicate| ERROR_DUP
+    CHECK_PRIORITY -->|Unique| VALIDATE_REQ
+    
+    VALIDATE_REQ -->|Invalid| ERROR_INVALID
+    VALIDATE_REQ -->|Valid| CHECK_8021X
+    
+    CHECK_8021X -->|Yes| PROVISION_PRIV
+    CHECK_8021X -->|No| BUILD_REQ
+    
+    PROVISION_PRIV --> PROVISION_CLIENT
+    PROVISION_CLIENT --> PROVISION_CA
+    PROVISION_CA --> WAIT_AMT
+    WAIT_AMT --> BUILD_REQ
+    
+    BUILD_REQ --> CALL_ADD
+    BUILD_REQ --> CALL_UPDATE
+    BUILD_REQ --> CALL_DELETE
+    
+    CALL_ADD --> SUCCESS
+    CALL_UPDATE --> SUCCESS
+    CALL_DELETE --> SUCCESS
+    
+    classDef successstyle fill:#e6ffe6,stroke:#333,stroke-width:2px
+    classDef errorstyle fill:#ffe6e6,stroke:#333,stroke-width:2px
+    classDef decisionstyle fill:#fff4e6,stroke:#333,stroke-width:2px
+    classDef processstyle fill:#f0e6ff,stroke:#333,stroke-width:2px
+    
+    class SUCCESS successstyle
+    class ERROR_NO_WIFI,ERROR_DUP,ERROR_INVALID errorstyle
+    class CHECK_WIFI,CHECK_NAME,CHECK_PRIORITY,CHECK_8021X decisionstyle
+    class LOAD_DEV,OPEN_WSMAN,GET_EXISTING,VALIDATE_REQ,PROVISION_PRIV,PROVISION_CLIENT,PROVISION_CA,WAIT_AMT,BUILD_REQ,CALL_ADD,CALL_UPDATE,CALL_DELETE processstyle
+```
+
 Implemented in
 [internal/usecase/devices/wifiprofile.go](../internal/usecase/devices/wifiprofile.go).
 Responsibilities that sit between the API and the SDK:
@@ -128,25 +352,31 @@ Responsibilities that sit between the API and the SDK:
 ```mermaid
 sequenceDiagram
     participant C as API Consumer
-    participant A as Console API (gin)
-    participant U as Devices Use Case
-    participant W as WSMAN adapter (go-wsman-messages)
-    participant D as AMT Device
+    participant A as ☁️ Console API (gin)
+    participant U as ☁️ Devices Use Case
+    participant W as ☁️ WSMAN adapter (go-wsman-messages)
+    participant D as 🖥️ Physical AMT Device
+
+    Note over A,W: Console (Cloud/Data Center)
+    Note over D: Physical Hardware (Customer Site)
 
     C->>A: POST /wireless/profile/{guid} (JSON)
     A->>A: Bind + validate (wirelessprofile)
     A->>U: AddWirelessProfile(guid, profile)
     U->>W: GetWiFiSettings()
     W->>D: WSMAN enumerate CIM_WiFiEndpointSettings
-    D-->>W: existing settings
+    Note over W,D: Network: SOAP/XML over HTTPS
+    D-->>W: existing settings from device
     U->>U: check duplicate name / priority
     alt profile uses 802.1x
         U->>W: AddPrivateKey / AddClientCert / AddTrustedRootCert
         W->>D: WSMAN AMT_PublicKeyManagementService
+        Note over D: Certs stored on device
         U->>U: pause for cert handling
     end
     U->>W: AddWiFiSettings(wifi, 8021x, endpoint, certHandles)
     W->>D: WSMAN AMT_WiFiPortConfigurationService.AddWiFiSettings
+    Note over D: WiFi profile stored on device
     D-->>W: result
     W-->>U: ok
     U-->>A: nil error
@@ -155,17 +385,17 @@ sequenceDiagram
 
 ---
 
-## 4. AMT Device side
+## 4. 🖥️ Physical AMT Device side (Customer Site Hardware)
 
-The device exposes the WS-Management class model the SDK targets:
+The **physical AMT device firmware** exposes the WS-Management class model the SDK targets. All WiFi profiles and certificates are **stored on the device hardware itself**, not in Console:
 
-- **`AMT_WiFiPortConfigurationService`** — service that adds/updates wireless
+- **`AMT_WiFiPortConfigurationService`** — service running on device firmware that adds/updates wireless
   profiles (`AddWiFiSettings`, `UpdateWiFiSettings`).
-- **`CIM_WiFiEndpointSettings`** — one instance per wireless profile
+- **`CIM_WiFiEndpointSettings`** — one instance per wireless profile stored **on the device**
   (SSID, priority, authentication/encryption method).
-- **`CIM_IEEE8021xSettings`** — the 802.1x/EAP settings linked to an endpoint
+- **`CIM_IEEE8021xSettings`** — the 802.1x/EAP settings stored **on the device**, linked to an endpoint
   settings instance via `CIM_ConcreteDependency`.
-- **`AMT_PublicKeyManagementService`** — stores the certificates and private keys
+- **`AMT_PublicKeyManagementService`** — stores the certificates and private keys **on the device hardware**
   referenced by 802.1x profiles.
 
 Per the Intel AMT SDK, `AddWiFiSettings` / `UpdateWiFiSettings` are gated by

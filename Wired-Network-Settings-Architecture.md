@@ -5,22 +5,113 @@ without having to read or rewrite the combined `networkSettings` payload.
 
 ## 1. High-level architecture
 
-Two systems are involved: Console (the management application) and the AMT Device
-(the managed endpoint). Console exposes a user-facing REST API on one side and
-talks to the device over WS-Management (WSMAN) on the other, using the Intel® AMT
-SDK semantics implemented by the `go-wsman-messages` library.
+Two **physically separate** systems are involved:
+- ☁️ **Console** (the management application running in cloud/data center)
+- 🖥️ **AMT Device** (the physical Intel vPro hardware at customer site)
+
+Console exposes a user-facing REST API on one side and talks to the device over WS-Management (WSMAN) on the other, using the Intel® AMT SDK semantics implemented by the `go-wsman-messages` library.
+
+### Architecture Overview
+
+```mermaid
+flowchart TD
+    subgraph External[External Clients]
+        WEB_UI[Web UI]
+        CURL[curl / REST Client]
+        SCRIPTS[Automation Scripts]
+    end
+    
+    subgraph Console_API["☁️ Console REST API Layer<br/>(Cloud/Data Center)"]
+        GET_EP[GET /api/v1/amt/networkSettings/wired/:guid]
+        PATCH_EP[PATCH /api/v1/amt/networkSettings/wired/:guid]
+        HANDLER[network.go Handler]
+        VALIDATOR[Request Validator]
+    end
+    
+    subgraph UseCase_Layer["☁️ Use Case Layer - Business Logic<br/>(Console)"]
+        GET_UC[GetWiredNetworkSettings]
+        PATCH_UC[PatchWiredNetworkSettings]
+        VALIDATE_UC[validateWiredNetworkConfig]
+        BUILD_REQ[buildWiredSettingsRequest]
+    end
+    
+    subgraph WSMAN_Layer["☁️ WSMAN Management Layer<br/>(Console)"]
+        SETUP[SetupWsmanClient]
+        GET_WSMAN[GetEthernetPortSettings]
+        PUT_WSMAN[PutEthernetPortSettings]
+    end
+    
+    subgraph Device["🖥️ Physical Intel® AMT Device<br/>(Customer Site Hardware)"]
+        ETH_PORT[AMT_EthernetPortSettings]
+        DHCP_CONF[DHCP Configuration]
+        STATIC_CONF[Static IP Configuration]
+        SYNC_CONF[IP Sync with Host OS]
+    end
+    
+    WEB_UI --> GET_EP
+    WEB_UI --> PATCH_EP
+    CURL --> GET_EP
+    CURL --> PATCH_EP
+    SCRIPTS --> GET_EP
+    SCRIPTS --> PATCH_EP
+    
+    GET_EP --> HANDLER
+    PATCH_EP --> HANDLER
+    HANDLER --> VALIDATOR
+    
+    VALIDATOR --> GET_UC
+    VALIDATOR --> PATCH_UC
+    
+    GET_UC --> SETUP
+    PATCH_UC --> SETUP
+    PATCH_UC --> VALIDATE_UC
+    PATCH_UC --> BUILD_REQ
+    
+    SETUP --> GET_WSMAN
+    BUILD_REQ --> PUT_WSMAN
+    
+    GET_WSMAN -->|SOAP/XML over HTTPS| ETH_PORT
+    PUT_WSMAN -->|SOAP/XML over HTTPS| ETH_PORT
+    
+    ETH_PORT --> DHCP_CONF
+    ETH_PORT --> STATIC_CONF
+    ETH_PORT --> SYNC_CONF
+    
+    classDef externalstyle fill:#e6f7ff,stroke:#333,stroke-width:2px
+    classDef consolestyle fill:#cce6ff,stroke:#0066cc,stroke-width:3px
+    classDef apistyle fill:#b3d9ff,stroke:#0066cc,stroke-width:2px
+    classDef usecasestyle fill:#99ccff,stroke:#0066cc,stroke-width:2px
+    classDef wsmanstyle fill:#80bfff,stroke:#0066cc,stroke-width:2px
+    classDef devicestyle fill:#ffcccc,stroke:#cc0000,stroke-width:3px
+    
+    class WEB_UI,CURL,SCRIPTS externalstyle
+    class Console_API,UseCase_Layer,WSMAN_Layer consolestyle
+    class GET_EP,PATCH_EP,HANDLER,VALIDATOR apistyle
+    class GET_UC,PATCH_UC,VALIDATE_UC,BUILD_REQ usecasestyle
+    class SETUP,GET_WSMAN,PUT_WSMAN wsmanstyle
+    class Device devicestyle
+    class ETH_PORT,DHCP_CONF,STATIC_CONF,SYNC_CONF devicestyle
+```
+
+### Component Interaction
 
 ```mermaid
 flowchart LR
-    Client[REST client] -->|GET / PATCH networkSettings/wired/:guid| ConsoleAPI[Console REST API]
-    subgraph Console
+    Client[REST client] -->|GET / PATCH networkSettings/wired/:guid| ConsoleAPI[☁️ Console REST API]
+    subgraph Console["☁️ Console (Cloud/Data Center)"]
         ConsoleAPI --> UseCase[Devices Use Case]
         UseCase --> WSMAN[wsman.Management adapter]
     end
-    WSMAN -->|SOAP / XML over HTTPS| EthPort
-    subgraph Device[Intel® AMT Device]
-        EthPort[AMT_EthernetPortSettings]
+    WSMAN -->|SOAP / XML over HTTPS<br/>Network Communication| EthPort
+    subgraph Device["🖥️ Physical Intel® AMT Device<br/>(Customer Site)"]
+        EthPort[AMT_EthernetPortSettings<br/>stored on device]
     end
+    
+    classDef consolestyle fill:#cce6ff,stroke:#0066cc,stroke-width:3px
+    classDef devicestyle fill:#ffcccc,stroke:#cc0000,stroke-width:3px
+    
+    class Console consolestyle
+    class Device devicestyle
 ```
 
 ## 2. Console interfaces and data
@@ -97,17 +188,21 @@ GET flow — `GetWiredNetworkSettings` reuses `GetNetworkSettings` to read the
 ```mermaid
 sequenceDiagram
     participant C as REST client
-    participant API as Console API
-    participant UC as Devices Use Case
-    participant W as wsman.Management
-    participant D as AMT Device
+    participant API as ☁️ Console API
+    participant UC as ☁️ Devices Use Case
+    participant W as ☁️ wsman.Management
+    participant D as 🖥️ Physical AMT Device
+
+    Note over API,W: Console (Cloud/Data Center)
+    Note over D: Physical Hardware (Customer Site)
 
     C->>API: GET networkSettings/wired/:guid
     API->>UC: GetWiredNetworkSettings(guid)
     UC->>UC: GetNetworkSettings(guid)
     UC->>W: GetNetworkSettings()
     W->>D: Enumerate + Pull AMT_EthernetPortSettings
-    D-->>W: settings list
+    Note over W,D: Network: SOAP/XML over HTTPS
+    D-->>W: settings list from device
     UC->>UC: select wired port / build WiredNetworkInfo
     alt no wired interface
         UC-->>API: ErrNotFound
@@ -126,23 +221,76 @@ PATCH flow — `PatchWiredNetworkSettings` loads the device by GUID, opens a
 ```mermaid
 sequenceDiagram
     participant C as REST client
-    participant API as Console API
-    participant UC as Devices Use Case
-    participant W as wsman.Management
-    participant D as AMT Device
+    participant API as ☁️ Console API
+    participant UC as ☁️ Devices Use Case
+    participant W as ☁️ wsman.Management
+    participant D as 🖥️ Physical AMT Device
+
+    Note over API,W: Console (Cloud/Data Center)
+    Note over D: Physical Hardware (Customer Site)
 
     C->>API: PATCH networkSettings/wired/:guid
     API->>UC: PatchWiredNetworkSettings(guid, req)
     UC->>UC: reject ieee8021x (501) / validate combo rules
     UC->>W: GetEthernetPortSettings()
     W->>D: Enumerate + Pull AMT_EthernetPortSettings
-    D-->>W: settings list
+    Note over W,D: Network: SOAP/XML over HTTPS
+    D-->>W: settings list from device
     UC->>UC: buildWiredSettingsRequest(current, req)
     UC->>W: PutEthernetPortSettings(req, instanceID)
     W->>D: AMT_EthernetPortSettings.Put
+    Note over D: Settings updated on device
     D-->>W: response
     UC-->>API: nil
     API-->>C: 204 No Content
+```
+
+### Configuration Modes Decision Tree
+
+```mermaid
+flowchart TD
+    START[PATCH Request Received]
+    CHECK_DHCP{dhcpEnabled<br/>= true?}
+    DHCP_MODE[DHCP Mode]
+    FORCE_SYNC[IpSyncEnabled = true<br/>Clear static fields]
+    
+    CHECK_SYNC{ipSyncEnabled<br/>= true?}
+    SYNC_MODE[IP Sync Mode]
+    SYNC_HOST[Sync IP with Host OS<br/>Clear static fields]
+    
+    STATIC_MODE[Static IP Mode]
+    VALIDATE_STATIC{All required<br/>fields present?}
+    APPLY_STATIC[Apply Static IP Config<br/>ipAddress, subnetMask,<br/>defaultGateway, primaryDNS]
+    
+    ERROR_MISSING[400 Bad Request<br/>Missing required fields]
+    ERROR_CONFLICT[400 Bad Request<br/>Conflicting configuration]
+    SUCCESS[204 No Content]
+    
+    START --> CHECK_DHCP
+    CHECK_DHCP -->|Yes| DHCP_MODE
+    CHECK_DHCP -->|No| CHECK_SYNC
+    
+    DHCP_MODE --> FORCE_SYNC
+    FORCE_SYNC --> SUCCESS
+    
+    CHECK_SYNC -->|Yes| SYNC_MODE
+    CHECK_SYNC -->|No| STATIC_MODE
+    
+    SYNC_MODE --> SYNC_HOST
+    SYNC_HOST --> SUCCESS
+    
+    STATIC_MODE --> VALIDATE_STATIC
+    VALIDATE_STATIC -->|Yes| APPLY_STATIC
+    VALIDATE_STATIC -->|No| ERROR_MISSING
+    APPLY_STATIC --> SUCCESS
+    
+    classDef successstyle fill:#e6ffe6,stroke:#333,stroke-width:2px
+    classDef errorstyle fill:#ffe6e6,stroke:#333,stroke-width:2px
+    classDef decisionstyle fill:#fff4e6,stroke:#333,stroke-width:2px
+    
+    class SUCCESS successstyle
+    class ERROR_MISSING,ERROR_CONFLICT errorstyle
+    class CHECK_DHCP,CHECK_SYNC,VALIDATE_STATIC decisionstyle
 ```
 
 Other flows:
