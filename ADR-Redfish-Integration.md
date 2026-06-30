@@ -31,7 +31,33 @@ Decision:
 
 ### Branching and Tagging Flow
 
-#### Branch Structure
+#### Branch Structure Diagram
+
+```mermaid
+gitGraph
+    commit id: "v1.19.0 GA"
+    commit id: "v1.19.1 GA"
+    branch redfish
+    checkout redfish
+    commit id: "Redfish MVP" tag: "v1.19.1-redfish.preview.1"
+    commit id: "Redfish fixes" tag: "v1.19.1-redfish.preview.2"
+    checkout main
+    commit id: "v1.20.0 GA"
+    commit id: "Bug fixes"
+    commit id: "v1.20.1 GA"
+    checkout redfish
+    merge main tag: "Sync from main"
+    commit id: "Redfish enhancements" tag: "v1.20.1-redfish.preview.1"
+    commit id: "Redfish polish" tag: "v1.20.1-redfish.preview.2"
+    checkout main
+    commit id: "v1.21.0 GA"
+    checkout redfish
+    commit id: "GA readiness"
+    checkout main
+    merge redfish tag: "v1.22.0 GA with Redfish"
+```
+
+#### Branch Structure (Text Representation)
 
 ```ascii
 main  ------------------------------------->  (GA Console Releases)

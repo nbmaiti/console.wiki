@@ -14,6 +14,82 @@ The current data model does not store many of the required fields (TLS mode, UPI
 
 ## Decision
 
+### Architecture Overview
+
+```mermaid
+flowchart TD
+    subgraph Devices[Device Fleet]
+        D1[vPro Device with LMS]
+        D2[vPro Device without LMS]
+        D3[Non-vPro Device]
+    end
+    
+    subgraph OS_Scheduler[OS Scheduler Layer]
+        WIN[Windows Task Scheduler]
+        LIN[Linux systemd timer]
+    end
+    
+    subgraph RPC[rpc Binary]
+        AMTINFO[rpc amtinfo --sync]
+        AMT_COLLECT[AMT/ME Collection via WSMAN]
+        OS_COLLECT[OS Platform Collection]
+        LMS_PROBE[LMS Detection]
+    end
+    
+    subgraph Console_API[Console REST API]
+        PATCH[PATCH /api/v1/devices]
+        POST[POST /api/v1/devices]
+        GET[GET /api/v1/devices]
+    end
+    
+    subgraph Console_Storage[Console Storage]
+        DEVICE_TABLE[devices table]
+        DEVICE_INFO[deviceInfo JSON column]
+    end
+    
+    subgraph UI[Sample Web UI]
+        DASHBOARD[Device Dashboard]
+        FILTER[Filters & Search]
+        EXPORT[CSV/JSON Export]
+    end
+    
+    D1 --> WIN
+    D2 --> LIN
+    D3 --> LIN
+    
+    WIN -->|1-hour interval| AMTINFO
+    LIN -->|1-hour interval| AMTINFO
+    
+    AMTINFO --> AMT_COLLECT
+    AMTINFO --> OS_COLLECT
+    AMTINFO --> LMS_PROBE
+    
+    AMT_COLLECT -->|Try PATCH| PATCH
+    OS_COLLECT -->|Try PATCH| PATCH
+    LMS_PROBE -->|Try PATCH| PATCH
+    
+    PATCH -->|404 Unknown Device| POST
+    POST -->|Create discovered record| DEVICE_TABLE
+    POST -->|Retry| PATCH
+    
+    PATCH -->|Update| DEVICE_INFO
+    
+    GET --> DEVICE_INFO
+    DEVICE_INFO --> DASHBOARD
+    DASHBOARD --> FILTER
+    DASHBOARD --> EXPORT
+    
+    classDef devicestyle fill:#e6f7ff,stroke:#333,stroke-width:2px
+    classDef rpcstyle fill:#ffe6e6,stroke:#333,stroke-width:2px
+    classDef consolestyle fill:#e6ffe6,stroke:#333,stroke-width:2px
+    classDef uistyle fill:#fff4e6,stroke:#333,stroke-width:2px
+    
+    class D1,D2,D3 devicestyle
+    class AMTINFO,AMT_COLLECT,OS_COLLECT,LMS_PROBE rpcstyle
+    class PATCH,POST,GET,DEVICE_TABLE,DEVICE_INFO consolestyle
+    class DASHBOARD,FILTER,EXPORT uistyle
+```
+
 ### 1. Data Model
 
 **Extend `deviceInfo` JSON** (both MPS and Console) with all new fields. `deviceInfo` is already a schemaless TEXT/JSON column; no new column is introduced. All new fields — both AMT/ME firmware fields and OS/platform fields — are added as **flat top-level keys**, consistent with the existing flat AMT keys (`fwVersion`, `fwBuild`, etc.):
@@ -56,6 +132,62 @@ Six API changes are required across Console and rpc-go:
 | 6 | `rpc amtinfo --sync` payload | rpc-go | Extend `syncDeviceInfo` with new flat fields; `rpc amtinfo` already falls back to OS-only data when AMT is unavailable; **add 404→POST fallback: on `404` from `PATCH`, call `POST /api/v1/devices` to create a minimal `connectionStatus=discovered` record, then re-issue the `PATCH`** |
 
 ### 3. Discovery Procedures Setup
+
+```mermaid
+flowchart LR
+    subgraph Device_OS[Device Operating System]
+        SCHED[OS Scheduler<br/>Task Scheduler/systemd timer]
+        RPC_BIN[rpc binary]
+    end
+    
+    subgraph RPC_Flow[rpc amtinfo --sync Execution]
+        direction TB
+        START[Start]
+        AMT_CHECK{AMT<br/>Available?}
+        AMT_DATA[Collect AMT Data<br/>via WSMAN/MEI]
+        OS_DATA[Collect OS Data<br/>LMS, CPU, IP, etc]
+        MERGE[Merge Data]
+        API_CALL[PATCH /api/v1/devices]
+        CHECK_404{404<br/>Response?}
+        POST_CALL[POST /api/v1/devices<br/>Create discovered record]
+        RETRY[Retry PATCH]
+        SUCCESS[Exit 0]
+        FAIL[Exit non-zero]
+        
+        START --> AMT_CHECK
+        AMT_CHECK -->|Yes| AMT_DATA
+        AMT_CHECK -->|No| OS_DATA
+        AMT_DATA --> MERGE
+        OS_DATA --> MERGE
+        MERGE --> API_CALL
+        API_CALL --> CHECK_404
+        CHECK_404 -->|Yes| POST_CALL
+        CHECK_404 -->|No| SUCCESS
+        POST_CALL --> RETRY
+        RETRY --> SUCCESS
+        API_CALL -->|Error| FAIL
+    end
+    
+    subgraph Console_Backend[Console]
+        API[REST API]
+        DB[(Database<br/>deviceInfo JSON)]
+    end
+    
+    SCHED -->|Triggers<br/>1-hour interval| RPC_BIN
+    RPC_BIN --> START
+    API_CALL --> API
+    POST_CALL --> API
+    RETRY --> API
+    API --> DB
+    
+    classDef schedstyle fill:#e6f7ff,stroke:#333,stroke-width:2px
+    classDef rpcstyle fill:#ffe6e6,stroke:#333,stroke-width:2px
+    classDef consolestyle fill:#e6ffe6,stroke:#333,stroke-width:2px
+    
+    class SCHED,RPC_BIN schedstyle
+    class START,AMT_CHECK,AMT_DATA,OS_DATA,MERGE,API_CALL,CHECK_404,POST_CALL,RETRY,SUCCESS,FAIL rpcstyle
+    class API,DB consolestyle
+```
 
 Discovery data collection is built directly into the existing `rpc` binary in rpc-go — no new binary and no long-running service daemon are introduced. The existing `rpc amtinfo --sync` command is extended to also collect OS/platform fields; the OS platform scheduler provides the periodic cadence:
 
